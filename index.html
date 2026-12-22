@@ -28,7 +28,7 @@ input{width:100%;margin:6px 0 10px}
 </style>
 </head>
 <body>
-<h1>Radar ao Vivo</h1>
+<h1>Radar ao Vivo <small class="m">v2</small></h1>
 <nav>
 <button data-v="vivo" class="on">Ao vivo</button><button data-v="agenda">Agenda</button>
 <button data-v="sinais">Sinais</button><button data-v="ajustes">Ajustes</button>
@@ -48,8 +48,9 @@ input{width:100%;margin:6px 0 10px}
 <section id="ajustes" hidden>
 <label>Chave da API-Football<input id="chave" type="password" autocomplete="off"></label>
 <label>Intervalo entre varreduras (minutos)<input id="intervalo" type="number" min="1" inputmode="numeric"></label>
+<label>Jogos analisados por varredura<input id="porVez" type="number" min="1" max="20" inputmode="numeric"></label>
 <button class="p" id="salvar">Salvar</button>
-<p class="m">A chave fica guardada só neste aparelho. Plano grátis: 100 chamadas por dia, cerca de 3 por varredura.</p>
+<p class="m">A chave fica guardada só neste aparelho. Plano grátis: 100 chamadas por dia, cada varredura gasta 2 mais 1 por jogo analisado.</p>
 <p class="m">Mantenha o app aberto e a tela ligada. O iPhone pausa a varredura em segundo plano.</p>
 <p class="m">Os pesos e a probabilidade não foram testados em histórico. Sinal não é garantia de lucro. A odd da sua casa precisa ser igual ou maior que a odd mínima.</p>
 </section>
@@ -64,7 +65,7 @@ const gravar=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
 const hoje=()=>new Date().toLocaleDateString("en-CA",{timeZone:"America/Sao_Paulo"});
 
-let historico={},semDados={},restantes=null,ultima=0,timer=null,ligado=false,trava=null,fila=Promise.resolve();
+let quente={},historico={},semDados={},restantes=null,ultima=0,timer=null,ligado=false,trava=null,fila=Promise.resolve();
 const guardado=ler("historico",null);
 if(guardado&&guardado.dia===hoje())historico=guardado.h;
 
@@ -88,7 +89,7 @@ async function chamar(caminho,params){
  if(erros.length)throw new Error(erros.join(" "));
  return d.response;
 }
-const lotes=l=>Array.from({length:Math.ceil(l.length/20)},(_,i)=>l.slice(i*20,i*20+20));
+const GRANDES=[2,3,11,13,39,40,61,71,72,78,88,94,135,140,144,203];
 
 // ---------- Cálculo ----------
 const numero=v=>parseFloat(String(v))||0;
@@ -181,28 +182,35 @@ function mostrarSinais(){
 async function varrer(){
  $("info").textContent="Varrendo…";
  const vivos=await api("fixtures",{live:"all"});
- let alvo=vivos.filter(j=>elegivel(j)&&(semDados[j.fixture.id]||0)<2);
- alvo.sort((a,b)=>(b.fixture.id in historico)-(a.fixture.id in historico));
- alvo=alvo.slice(0,40);
- const lista=[];
+ const prio=j=>(j.fixture.id in quente?quente[j.fixture.id]:0)+(GRANDES.includes(j.league.id)?0.3:0);
+ const alvo=vivos.filter(j=>elegivel(j)&&!semDados[j.fixture.id]).sort((a,b)=>prio(b)-prio(a))
+  .slice(0,Math.max(1,ler("porVez",5)));
+ const lista=[];let aviso="";
  if(alvo.length){
-  const det=[];
-  for(const l of lotes(alvo.map(j=>j.fixture.id)))det.push(...await api("fixtures",{ids:l.join("-")}));
-  const odds=Object.fromEntries((await api("odds/live",{})).map(o=>[o.fixture.id,o]));
-  det.forEach(j=>{const a=analisar(j,odds,historico);
-   if(a)lista.push(a);else semDados[j.fixture.id]=(semDados[j.fixture.id]||0)+1;});
+  let odds={};
+  try{odds=Object.fromEntries((await api("odds/live",{})).map(o=>[o.fixture.id,o]))}
+  catch(e){aviso=" · sem odds: "+e.message}
+  let n=0;
+  for(const j of alvo){
+   $("info").textContent=`Analisando jogo ${++n} de ${alvo.length}…`;
+   let st;
+   try{st=await api("fixtures/statistics",{fixture:j.fixture.id})}
+   catch(e){if(!lista.length)throw e;aviso+=" · parou: "+e.message;break}
+   const a=analisar({...j,statistics:st},odds,historico);
+   if(a){lista.push(a);quente[a.id]=a.pressao}else semDados[j.fixture.id]=1;
+  }
   gravar("historico",{dia:hoje(),h:historico});
  }
  registrar(lista);mostrar(lista);
  if(lista.some(a=>a.status==="SINAL"))navigator.vibrate?.(300);
- $("info").textContent=`${new Date().toLocaleTimeString("pt-BR")} · ${vivos.length} ao vivo · ${lista.length} analisados · restam ${restantes??"?"} chamadas`;
+ $("info").textContent=`${new Date().toLocaleTimeString("pt-BR")} · ${vivos.length} ao vivo · ${lista.length} analisados · restam ${restantes??"?"} chamadas`+aviso;
 }
 async function ciclo(){
  const meu=timer;
  try{await varrer()}catch(e){$("info").textContent="Falha: "+e.message}
  if(!ligado||meu!==timer)return;
  if(restantes!==null&&Number(restantes)<4){parar();$("info").textContent="Cota diária acabando. Varredura parada.";return}
- timer=setTimeout(ciclo,Math.max(1,ler("intervalo",8))*60000);
+ timer=setTimeout(ciclo,Math.max(1,ler("intervalo",10))*60000);
 }
 async function acender(){try{trava=await navigator.wakeLock.request("screen")}catch(e){}}
 function parar(){ligado=false;clearTimeout(timer);timer=null;trava?.release();$("ligar").textContent="Iniciar varredura"}
@@ -235,7 +243,7 @@ $("bAgenda").onclick=async()=>{
 $("bRes").onclick=async()=>{
  const s=ler("sinais",[]),pend=[...new Set(s.filter(x=>!x.resultado).map(x=>x.id))];
  try{
-  for(const l of lotes(pend))for(const j of await api("fixtures",{ids:l.join("-")})){
+  for(const id of pend)for(const j of await api("fixtures",{id})){
    const ft=j.score.fulltime;
    if(!["FT","AET","PEN"].includes(j.fixture.status.short)||ft.home===null)continue;
    s.filter(x=>x.id===j.fixture.id&&!x.resultado).forEach(x=>{
@@ -250,8 +258,9 @@ document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
  if(b.dataset.v==="sinais")mostrarSinais();
 });
 $("chave").value=ler("chave","");
-$("intervalo").value=ler("intervalo",8);
-$("salvar").onclick=()=>{gravar("chave",$("chave").value.trim());gravar("intervalo",Number($("intervalo").value)||8);
+$("intervalo").value=ler("intervalo",10);
+$("porVez").value=ler("porVez",5);
+$("salvar").onclick=()=>{gravar("chave",$("chave").value.trim());gravar("intervalo",Number($("intervalo").value)||10);gravar("porVez",Number($("porVez").value)||5);
  $("info").textContent="Ajustes salvos."};
 if(ler("chave",""))$("info").textContent="Pronto. Toque em Iniciar varredura.";
 </script>

@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Radar">
+<title>Radar ao Vivo</title>
+<style>
+:root{--f:#f2f2f7;--c:#fff;--t:#111;--m:#6b6b70;--a:#0a7d46;--l:#ddd}
+@media(prefers-color-scheme:dark){:root{--f:#000;--c:#1c1c1e;--t:#f2f2f2;--m:#9a9aa0;--a:#30d17a;--l:#333}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--f);color:var(--t);font:16px -apple-system,system-ui,sans-serif;
+padding:env(safe-area-inset-top) 12px calc(env(safe-area-inset-bottom) + 24px)}
+h1{font-size:24px;margin:14px 0 8px}
+nav{display:flex;gap:6px;margin-bottom:10px}
+button,input{font:inherit;border-radius:10px;border:1px solid var(--l);padding:11px;background:var(--c);color:var(--t)}
+nav button{flex:1;padding:9px 2px;font-size:14px}
+nav button.on,.p{background:var(--a);border-color:var(--a);color:#fff;font-weight:600}
+input{width:100%;margin:6px 0 10px}
+.p,.w{width:100%;margin-bottom:8px}
+.card{background:var(--c);border-radius:14px;padding:12px;margin-bottom:10px;border:2px solid transparent}
+.card.s{border-color:var(--a)}
+.tag{font-size:12px;font-weight:700;color:var(--m);text-transform:uppercase}
+.s .tag{color:var(--a)}
+.m{color:var(--m);font-size:14px}
+.big{font-size:17px;font-weight:600;margin:3px 0}
+</style>
+</head>
+<body>
+<h1>Radar ao Vivo <small class="m">v2</small></h1>
+<nav>
+<button data-v="vivo" class="on">Ao vivo</button><button data-v="agenda">Agenda</button>
+<button data-v="sinais">Sinais</button><button data-v="ajustes">Ajustes</button>
+</nav>
+<p class="m" id="info">Informe sua chave em Ajustes, ou toque em Ver demonstração.</p>
+
+<section id="vivo">
+<button class="p" id="ligar">Iniciar varredura</button>
+<button class="w" id="demo">Ver demonstração (jogos inventados)</button>
+<div id="lista"></div>
+</section>
+
+<section id="agenda" hidden><button class="p" id="bAgenda">Carregar jogos de hoje (1 chamada)</button><div id="lAgenda"></div></section>
+
+<section id="sinais" hidden><button class="p" id="bRes">Conferir resultados</button><div id="resumo"></div><div id="lSinais"></div></section>
+
+<section id="ajustes" hidden>
+<label>Chave da API-Football<input id="chave" type="password" autocomplete="off"></label>
+<label>Intervalo entre varreduras (minutos)<input id="intervalo" type="number" min="1" inputmode="numeric"></label>
+<label>Jogos analisados por varredura<input id="porVez" type="number" min="1" max="20" inputmode="numeric"></label>
+<button class="p" id="salvar">Salvar</button>
+<p class="m">A chave fica guardada só neste aparelho. Plano grátis: 100 chamadas por dia, cada varredura gasta 2 mais 1 por jogo analisado.</p>
+<p class="m">Mantenha o app aberto e a tela ligada. O iPhone pausa a varredura em segundo plano.</p>
+<p class="m">Os pesos e a probabilidade não foram testados em histórico. Sinal não é garantia de lucro. A odd da sua casa precisa ser igual ou maior que a odd mínima.</p>
+</section>
+
+<script>
+const CFG={MIN_DE:20,MIN_ATE:80,MAX_DIF:1,JANELA:15,PRESSAO:0.55,DOMINIO:0.65,MARGEM:0.08,
+ ODD_MIN:1.40,ODD_MAX:3.50,GPM:0.030};
+const PESOS={"Shots on Goal":3,"Shots insidebox":2,"Total Shots":1,"Corner Kicks":1.5};
+const $=id=>document.getElementById(id);
+const ler=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}};
+const gravar=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const hoje=()=>new Date().toLocaleDateString("en-CA",{timeZone:"America/Sao_Paulo"});
+
+let quente={},historico={},semDados={},restantes=null,ultima=0,timer=null,ligado=false,trava=null,fila=Promise.resolve();
+const guardado=ler("historico",null);
+if(guardado&&guardado.dia===hoje())historico=guardado.h;
+
+// ---------- API (uma chamada por vez, no máximo ~9 por minuto) ----------
+function api(caminho,params){
+ const r=fila.then(()=>chamar(caminho,params));
+ fila=r.catch(()=>{});
+ return r;
+}
+async function chamar(caminho,params){
+ const chave=ler("chave","");
+ if(!chave)throw new Error("Informe sua chave em Ajustes.");
+ await new Promise(ok=>setTimeout(ok,Math.max(0,6500-(Date.now()-ultima))));
+ ultima=Date.now();
+ const r=await fetch("https://v3.football.api-sports.io/"+caminho+"?"+new URLSearchParams(params),
+  {headers:{"x-apisports-key":chave}});
+ if(!r.ok)throw new Error("Erro "+r.status+" na API.");
+ restantes=r.headers.get("x-ratelimit-requests-remaining")??restantes;
+ const d=await r.json();
+ const erros=Object.values(d.errors||{});
+ if(erros.length)throw new Error(erros.join(" "));
+ return d.response;
+}
+const GRANDES=[2,3,11,13,39,40,61,71,72,78,88,94,135,140,144,203];
+
+// ---------- Cálculo ----------
+const numero=v=>parseFloat(String(v))||0;
+function estatisticas(j){
+ const b={};
+ (j.statistics||[]).forEach(x=>b[x.team.id]=Object.fromEntries(x.statistics.map(s=>[s.type,numero(s.value)])));
+ const ids=[j.teams.home.id,j.teams.away.id];
+ return ids.every(i=>b[i]&&"Total Shots" in b[i])?ids.map(i=>b[i]):null;
+}
+const pontos=e=>Object.entries(PESOS).reduce((t,[n,p])=>t+p*(e[n]||0),0);
+function pressao(hist,min,est){
+ const atual=est.map(pontos);
+ const a=hist.find(([m])=>min-m>=5&&min-m<=CFG.JANELA);
+ if(a)return[atual.map((v,i)=>Math.max(0,v-a[1][i])/(min-a[0])),(min-a[0])+" min"];
+ return[atual.map(v=>v/Math.max(min,1)),"jogo todo"];
+}
+function probGol(min,pr){
+ const resto=Math.max(0,90-min)+5;
+ const fator=Math.min(1.5,Math.max(0.7,0.55+0.45*(pr[0]+pr[1])/0.75));
+ return 1-Math.exp(-CFG.GPM*fator*resto);
+}
+function oddOver(o,linha){
+ const st=o?.status||{};
+ if(!o||st.blocked||st.stopped||st.finished)return null;
+ for(const m of o.odds||[]){
+  const n=m.name.toLowerCase();
+  if(!(n.includes("over/under")||n.includes("match goals"))||/corner|card|half|home|away|extra/.test(n))continue;
+  const v=m.values.find(v=>String(v.value).toLowerCase()==="over"&&!v.suspended&&parseFloat(v.handicap)===linha);
+  if(v)return parseFloat(v.odd);
+ }
+ return null;
+}
+function elegivel(j){
+ const m=j.fixture.status.elapsed||0;
+ return["1H","HT","2H"].includes(j.fixture.status.short)&&m>=CFG.MIN_DE&&m<=CFG.MIN_ATE
+  &&Math.abs((j.goals.home||0)-(j.goals.away||0))<=CFG.MAX_DIF;
+}
+function analisar(j,odds,h){
+ const est=estatisticas(j);
+ if(!est)return null;
+ const id=j.fixture.id,min=j.fixture.status.elapsed;
+ const[pr,base]=pressao(h[id]||[],min,est);
+ (h[id]=h[id]||[]).push([min,est.map(pontos)]);
+ h[id]=h[id].slice(-30);
+ const total=pr[0]+pr[1],l=pr[0]>=pr[1]?0:1,dom=total?pr[l]/total:0;
+ const g=[j.goals.home||0,j.goals.away||0],linha=g[0]+g[1]+0.5;
+ const p=probGol(min,pr),odd=oddOver(odds[id],linha);
+ const times=[j.teams.home.name,j.teams.away.name];
+ const forte=pr[l]>=CFG.PRESSAO&&dom>=CFG.DOMINIO&&g[l]<=g[1-l]&&!est.some(e=>e["Red Cards"]);
+ const status=!forte?"observar":odd===null?"pressão (sem odd)"
+  :odd>=CFG.ODD_MIN&&odd<=CFG.ODD_MAX&&p*odd-1>=CFG.MARGEM?"SINAL":"pressão (odd não compensa)";
+ const par=n=>(est[0][n]||0)+"-"+(est[1][n]||0);
+ return{id,jogo:times[0]+" x "+times[1],liga:j.league.name,min,placar:g.join("-"),pressiona:times[l],
+  pressao:pr[l],dom,base,cantos:par("Corner Kicks"),noGol:par("Shots on Goal"),linha,odd,
+  minima:Math.ceil((1+CFG.MARGEM)/p*100)/100,status};
+}
+
+// ---------- Telas ----------
+const card=(classe,corpo)=>`<div class="card ${classe}">${corpo}</div>`;
+function mostrar(lista){
+ const peso=a=>a.status==="SINAL"?0:a.status.startsWith("pressão")?1:2;
+ lista.sort((a,b)=>peso(a)-peso(b)||b.pressao-a.pressao);
+ $("lista").innerHTML=lista.map(a=>card(a.status==="SINAL"?"s":"",
+  `<div class="tag">${a.status} · ${a.min}' · ${esc(a.liga)}</div>
+   <div class="big">${esc(a.jogo)} (${a.placar})</div>
+   <div>Pressiona: ${esc(a.pressiona)} · ${Math.round(a.dom*100)}%</div>
+   <div class="m">Pressão ${a.pressao.toFixed(2)} (${a.base}) · cantos ${a.cantos} · no gol ${a.noGol}</div>
+   <div>Mais de ${a.linha}: odd ${a.odd??"-"} · mínima ${a.minima.toFixed(2)}</div>`)).join("")
+  ||card("","Nenhum jogo dentro dos critérios agora.");
+}
+function registrar(lista){
+ const s=ler("sinais",[]);
+ lista.filter(a=>a.status==="SINAL"&&!s.some(x=>x.id===a.id&&x.linha===a.linha))
+  .forEach(a=>s.push({...a,data:hoje(),resultado:""}));
+ gravar("sinais",s);
+}
+function mostrarSinais(){
+ const s=ler("sinais",[]),f=s.filter(x=>x.resultado);
+ const lucro=f.reduce((t,x)=>t+x.lucro,0);
+ $("resumo").innerHTML=card("",f.length?
+  `<div class="big">${f.length} encerrados · ROI ${(100*lucro/f.length).toFixed(1)}%</div>
+   <div>${f.filter(x=>x.resultado==="green").length} green · lucro ${lucro.toFixed(2)} unidades</div>
+   <div class="m">Com menos de umas centenas de sinais, pode ser só sorte.</div>`:"Nenhum sinal encerrado ainda.");
+ $("lSinais").innerHTML=[...s].reverse().map(x=>card(x.resultado==="green"?"s":"",
+  `<div class="tag">${x.data} · ${x.resultado||"aguardando"}</div><div class="big">${esc(x.jogo)}</div>
+   <div class="m">${x.min}' · mais de ${x.linha} @ ${x.odd}</div>`)).join("");
+}
+
+// ---------- Ações ----------
+async function varrer(){
+ $("info").textContent="Varrendo…";
+ const vivos=await api("fixtures",{live:"all"});
+ const prio=j=>(j.fixture.id in quente?quente[j.fixture.id]:0)+(GRANDES.includes(j.league.id)?0.3:0);
+ const alvo=vivos.filter(j=>elegivel(j)&&!semDados[j.fixture.id]).sort((a,b)=>prio(b)-prio(a))
+  .slice(0,Math.max(1,ler("porVez",5)));
+ const lista=[];let aviso="";
+ if(alvo.length){
+  let odds={};
+  try{odds=Object.fromEntries((await api("odds/live",{})).map(o=>[o.fixture.id,o]))}
+  catch(e){aviso=" · sem odds: "+e.message}
+  let n=0;
+  for(const j of alvo){
+   $("info").textContent=`Analisando jogo ${++n} de ${alvo.length}…`;
+   let st;
+   try{st=await api("fixtures/statistics",{fixture:j.fixture.id})}
+   catch(e){if(!lista.length)throw e;aviso+=" · parou: "+e.message;break}
+   const a=analisar({...j,statistics:st},odds,historico);
+   if(a){lista.push(a);quente[a.id]=a.pressao}else semDados[j.fixture.id]=1;
+  }
+  gravar("historico",{dia:hoje(),h:historico});
+ }
+ registrar(lista);mostrar(lista);
+ if(lista.some(a=>a.status==="SINAL"))navigator.vibrate?.(300);
+ $("info").textContent=`${new Date().toLocaleTimeString("pt-BR")} · ${vivos.length} ao vivo · ${lista.length} analisados · restam ${restantes??"?"} chamadas`+aviso;
+}
+async function ciclo(){
+ const meu=timer;
+ try{await varrer()}catch(e){$("info").textContent="Falha: "+e.message}
+ if(!ligado||meu!==timer)return;
+ if(restantes!==null&&Number(restantes)<4){parar();$("info").textContent="Cota diária acabando. Varredura parada.";return}
+ timer=setTimeout(ciclo,Math.max(1,ler("intervalo",10))*60000);
+}
+async function acender(){try{trava=await navigator.wakeLock.request("screen")}catch(e){}}
+function parar(){ligado=false;clearTimeout(timer);timer=null;trava?.release();$("ligar").textContent="Iniciar varredura"}
+$("ligar").onclick=()=>{
+ if(ligado)return parar();
+ if(!ler("chave",""))return $("info").textContent="Informe sua chave em Ajustes.";
+ ligado=true;$("ligar").textContent="Parar varredura";acender();timer=setTimeout(ciclo,0);
+};
+document.addEventListener("visibilitychange",()=>{if(ligado&&!document.hidden)acender()});
+
+$("demo").onclick=()=>{
+ const nomes=["Shots on Goal","Total Shots","Shots insidebox","Corner Kicks"];
+ const jogo=(id,a,b,min,g,ec,ef)=>({fixture:{id,status:{short:"2H",elapsed:min}},league:{name:"Liga Fictícia"},
+  teams:{home:{id:1,name:a},away:{id:2,name:b}},goals:{home:g[0],away:g[1]},
+  statistics:[ec,ef].map((e,i)=>({team:{id:i+1},statistics:e.map((v,k)=>({type:nomes[k],value:v}))}))});
+ const odds={1:{odds:[{name:"Over/Under Line",values:[{value:"Over",handicap:"1.5",odd:"1.65"}]}]}};
+ mostrar([jogo(1,"Time Azul","Time Verde",62,[0,1],[8,19,13,9],[2,4,2,1]),
+          jogo(2,"Time Roxo","Time Cinza",55,[1,1],[2,6,3,3],[2,5,3,2])].map(j=>analisar(j,odds,{})));
+ $("info").textContent="Demonstração: jogos inventados.";
+};
+$("bAgenda").onclick=async()=>{
+ $("lAgenda").innerHTML=card("","Carregando…");
+ try{
+  const l=await api("fixtures",{date:hoje(),timezone:"America/Sao_Paulo"});
+  l.sort((a,b)=>a.fixture.date.localeCompare(b.fixture.date));
+  $("lAgenda").innerHTML=l.map(j=>card("",`<div class="tag">${j.fixture.date.slice(11,16)} · ${esc(j.league.country)} · ${esc(j.league.name)}</div>
+   <div>${esc(j.teams.home.name)} x ${esc(j.teams.away.name)}</div>`)).join("")||card("","Nenhum jogo hoje.");
+ }catch(e){$("lAgenda").innerHTML=card("",esc("Falha: "+e.message))}
+};
+$("bRes").onclick=async()=>{
+ const s=ler("sinais",[]),pend=[...new Set(s.filter(x=>!x.resultado).map(x=>x.id))];
+ try{
+  for(const id of pend)for(const j of await api("fixtures",{id})){
+   const ft=j.score.fulltime;
+   if(!["FT","AET","PEN"].includes(j.fixture.status.short)||ft.home===null)continue;
+   s.filter(x=>x.id===j.fixture.id&&!x.resultado).forEach(x=>{
+    const g=ft.home+ft.away>x.linha;x.resultado=g?"green":"red";x.lucro=g?x.odd-1:-1;});
+  }
+  gravar("sinais",s);mostrarSinais();
+ }catch(e){$("info").textContent="Falha: "+e.message}
+};
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("on",x===b));
+ document.querySelectorAll("section").forEach(s=>s.hidden=s.id!==b.dataset.v);
+ if(b.dataset.v==="sinais")mostrarSinais();
+});
+$("chave").value=ler("chave","");
+$("intervalo").value=ler("intervalo",10);
+$("porVez").value=ler("porVez",5);
+$("salvar").onclick=()=>{gravar("chave",$("chave").value.trim());gravar("intervalo",Number($("intervalo").value)||10);gravar("porVez",Number($("porVez").value)||5);
+ $("info").textContent="Ajustes salvos."};
+if(ler("chave",""))$("info").textContent="Pronto. Toque em Iniciar varredura.";
+</script>
+</body>
+</html>
